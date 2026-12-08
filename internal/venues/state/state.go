@@ -109,9 +109,11 @@ func (s *Store) fresh(now, takenAt time.Time) bool { return now.Sub(takenAt) <= 
 
 // SaveBalances replaces the balances of venue with a snapshot taken at at.
 // A balance that the venue no longer reports is zeroed, never deleted, as
-// its reservations refer to it (#248).
+// its reservations refer to it (#248). After the snapshots are written,
+// settled reservations older than their balance are released: the spent
+// funds are now accounted for.
 func (s *Store) SaveBalances(ctx context.Context, venue string, balances []venues.Balance, at time.Time) error {
-	return s.save(ctx, venue, KindBalances, at, func(tx *sql.Tx) error {
+	if err := s.save(ctx, venue, KindBalances, at, func(tx *sql.Tx) error {
 		assets := make([]string, 0, len(balances))
 		for _, b := range balances {
 			assets = append(assets, b.Asset)
@@ -125,7 +127,57 @@ func (s *Store) SaveBalances(ctx context.Context, venue string, balances []venue
 		_, err := tx.ExecContext(ctx, `UPDATE venue_balances SET free = 0, locked = 0, taken_at = $3
 			WHERE venue = $1 AND NOT (asset = ANY ($2::text[]))`, venue, assets, at)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return s.ReleaseSettled(ctx, venue, at)
+}
+
+// ReleaseSettled releases the reservations of venue whose settlement is
+// older than the last balance snapshot at at: the spent funds are now
+// accounted for in the new snapshot, safe to plan on again.
+func (s *Store) ReleaseSettled(ctx context.Context, venue string, at time.Time) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("venues: release settled: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ReleaseSettledIn(ctx, tx, venue, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReleaseSettledIn is ReleaseSettled in tx.
+func (s *Store) ReleaseSettledIn(ctx context.Context, tx *sql.Tx, venue string, at time.Time) error {
+	res, err := tx.ExecContext(ctx, `UPDATE venue_reservations SET released_at = $3
+		WHERE venue = $1 AND released_at IS NULL AND settled_at IS NOT NULL AND settled_at < $2`, venue, at)
+	if err != nil {
+		return fmt.Errorf("venues: release settled: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM venue_reservations
+			WHERE venue = $1 AND released_at IS NOT NULL AND settled_at IS NOT NULL AND settled_at < $2
+			ORDER BY id`, venue, at)
+		if err != nil {
+			return fmt.Errorf("venues: reseal released: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return fmt.Errorf("venues: reseal released: %w", err)
+			}
+			if err := rowseal.Reseal(ctx, tx, rowseal.VenueReservations, "id = $1::uuid", id); err != nil {
+				return err
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("venues: reseal released: %w", err)
+		}
+	}
+	return nil
 }
 
 // SaveInstruments replaces the markets of venue. A market that the venue
@@ -428,10 +480,16 @@ func (s *Store) ReserveIn(ctx context.Context, tx *sql.Tx, r Reservation) (Reser
 // openReservations returns the open reservations of a balance, each
 // checked against its seal, and their sum. A reservation changed in SQL is
 // refused: the balance cannot be planned on until it is reviewed.
+// Settled reservations count as open until a balance snapshot newer than
+// their settlement exists, so that spent funds are not planned again on a
+// stale balance.
 func openReservations(ctx context.Context, q querier, venue, asset string) ([]Reservation, shared.Decimal, error) {
 	sum := shared.Decimal{}
 	rows, err := q.QueryContext(ctx, `SELECT `+rowseal.VenueReservations.Fields("")+` FROM venue_reservations
-		WHERE venue = $1 AND asset = $2 AND released_at IS NULL`, venue, asset)
+		WHERE venue = $1 AND asset = $2 AND released_at IS NULL
+		AND (settled_at IS NULL OR settled_at >= COALESCE(
+			(SELECT taken_at FROM venue_balances WHERE venue = $1 AND asset = $2), '1970-01-01'::timestamptz))
+		ORDER BY created_at`, venue, asset)
 	if err != nil {
 		return nil, sum, fmt.Errorf("venues: read the reservations of %s at %s: %w", asset, venue, err)
 	}
@@ -475,7 +533,10 @@ func (s *Store) Release(ctx context.Context, id string) error {
 	return nil
 }
 
-// ReleaseIn is Release in tx.
+// ReleaseIn marks a reservation as settled: its order filled, failed, or
+// was cancelled, and the amount is known. The reservation stays open until
+// a balance snapshot newer than its settlement releases it, so that the
+// spent funds are not planned again on a stale snapshot.
 func (s *Store) ReleaseIn(ctx context.Context, tx *sql.Tx, id string) error {
 	t := rowseal.VenueReservations
 	r := t.NewRow()
@@ -492,7 +553,10 @@ func (s *Store) ReleaseIn(ctx context.Context, tx *sql.Tx, id string) error {
 	if r.Values[t.Index("released_at")].Valid {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE venue_reservations SET released_at = $2 WHERE id = $1::uuid`, id, s.Clock(ctx)); err != nil {
+	if r.Values[t.Index("settled_at")].Valid {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE venue_reservations SET settled_at = $2 WHERE id = $1::uuid`, id, s.Clock(ctx)); err != nil {
 		return fmt.Errorf("venues: release %s: %w", id, err)
 	}
 	return rowseal.Reseal(ctx, tx, t, "id = $1::uuid", id)
